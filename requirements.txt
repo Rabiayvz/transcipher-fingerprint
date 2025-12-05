@@ -1,0 +1,9 @@
+flask
+requests
+numpy
+opencv-python
+pycryptodome
+matplotlib
+tenseal
+requests
+Pillow

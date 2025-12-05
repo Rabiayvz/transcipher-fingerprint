@@ -1,0 +1,23 @@
+version: "3.9"
+
+services:
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: transcipher_server
+    command: python -m server.api_server
+    ports:
+      - "5000:5000"
+    volumes:
+      - .:/app
+      - ./server/database.json:/app/server/database.json # Database persistence
+    environment:
+      - FLASK_ENV=development
+      - PYTHONUNBUFFERED=1 # Log'ları anında göster
+    networks:
+      - fhe_network
+
+networks:
+  fhe_network:
+    driver: bridge
