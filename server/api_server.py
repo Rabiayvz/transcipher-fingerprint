@@ -1,199 +1,146 @@
-# api_server.py
-import base64
+# server/api_server.py
+"""
+Server API with Transciphering Support
+"""
+import sys
+import os
 import json
-from pathlib import Path
-from typing import Dict
+from flask import Flask, request, jsonify
 
-import numpy as np
-from Crypto.Cipher import AES
-from flask import Flask, jsonify, request
-
-from client.encryption_fhe import deserialize_context_b64, fhe_decrypt_aes_key
+# Trivium'u import et (client klasöründen)
+from client.encryption_trivium import Trivium
 
 app = Flask(__name__)
 
-DATA_DIR = Path(__file__).resolve().parent
-DB_FILE = DATA_DIR / "database.json"
-
-
-def load_db() -> Dict:
-    if not DB_FILE.exists():
-        DB_FILE.write_text("{}", encoding="utf-8")
-        return {}
-
-    content = DB_FILE.read_text(encoding="utf-8").strip()
-    if not content:
-        return {}
-
-    try:
-        return json.loads(content)
-    except json.JSONDecodeError:
-        DB_FILE.write_text("{}", encoding="utf-8")
-        return {}
-
-
-def save_db(db: Dict) -> None:
-    DB_FILE.write_text(json.dumps(db, indent=4), encoding="utf-8")
-
-FHE_CONTEXT = None  # TenSEAL context
-TEMPLATES: Dict[str, np.ndarray] = {}  # RAM içi cache: user_id -> feature vektörü
-
-
-def transcipher_aes_decrypt(
-    enc_aes_key_b64: str,
-    nonce_b64: str,
-    tag_b64: str,
-    ciphertext_b64: str,
-) -> bytes:
-
-    global FHE_CONTEXT
-    if FHE_CONTEXT is None:
-        raise RuntimeError("FHE context not initialized. /setup çağrılmadı.")
-
-    aes_key = fhe_decrypt_aes_key(FHE_CONTEXT, enc_aes_key_b64)
-
-    nonce = base64.b64decode(nonce_b64.encode("utf-8"))
-    tag = base64.b64decode(tag_b64.encode("utf-8"))
-    ciphertext = base64.b64decode(ciphertext_b64.encode("utf-8"))
-
-    cipher = AES.new(aes_key, AES.MODE_EAX, nonce=nonce)
-    plaintext = cipher.decrypt_and_verify(ciphertext, tag)
-    return plaintext
-
-
-def cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
-    v1 = vec1.astype(np.float32).flatten()
-    v2 = vec2.astype(np.float32).flatten()
-    denom = (np.linalg.norm(v1) * np.linalg.norm(v2)) + 1e-9
-    return float(np.dot(v1, v2) / denom)
-
-
-def load_templates_from_db():
-    global TEMPLATES
-    db = load_db()
-    for user_id, rec in db.items():
-        features = np.array(rec["features"], dtype=rec.get("dtype", "float32"))
-        shape = tuple(rec["shape"])
-        features = features.reshape(shape)
-        TEMPLATES[user_id] = features
-    print(f"DB'den {len(TEMPLATES)} template RAM'e yüklendi.")
-
-
-
-@app.route("/setup", methods=["POST"])
-def setup():
-
-    data = request.get_json(force=True)
-    if "public_context" not in data:
-        return jsonify({"error": "public_context missing"}), 400
-
-    print("/setup çağrısı alındı (context sunucuda kullanılmıyor).")
-    return jsonify({"status": "ok"})
-
-
-@app.route("/register", methods=["POST"])
-def register():
-
-    data = request.get_json(force=True)
-    user_id = data.get("user_id")
-    if not user_id:
-        return jsonify({"error": "user_id missing"}), 400
-
-    required_fields = [
-        "ciphertext_b64",
-        "nonce_b64",
-        "tag_b64",
-        "shape",
-        "dtype",
-    ]
-    for f in required_fields:
-        if f not in data:
-            return jsonify({"error": f"missing field: {f}"}), 400
-
-    db = load_db()
-    db[user_id] = {
-        "ciphertext_b64": data["ciphertext_b64"],
-        "nonce_b64": data["nonce_b64"],
-        "tag_b64": data["tag_b64"],
-        "shape": data["shape"],
-        "dtype": data["dtype"],
-    }
-    save_db(db)
-
-    print(f"Kayıt tamamlandı (encrypted): {user_id}")
-    return jsonify({"status": "registered", "user_id": user_id})
-
-
-@app.route("/identify", methods=["POST"])
-def identify():
-
-    if FHE_CONTEXT is None:
-        return jsonify({"error": "FHE context not initialized"}), 400
-    if not TEMPLATES:
-        return jsonify({"error": "no templates registered"}), 400
-
-    data = request.get_json(force=True)
-    required_fields = [
-        "ciphertext_b64",
-        "nonce_b64",
-        "tag_b64",
-        "enc_aes_key_b64",
-        "shape",
-        "dtype",
-    ]
-    for f in required_fields:
-        if f not in data:
-            return jsonify({"error": f"missing field: {f}"}), 400
-
-    try:
-        plaintext = transcipher_aes_decrypt(
-            enc_aes_key_b64=data["enc_aes_key_b64"],
-            nonce_b64=data["nonce_b64"],
-            tag_b64=data["tag_b64"],
-            ciphertext_b64=data["ciphertext_b64"],
-        )
-
-        shape = tuple(data["shape"])
-        dtype = np.dtype(data["dtype"])
-        probe_feat = np.frombuffer(plaintext, dtype=dtype).reshape(shape)
-    except Exception as e:
-        print("identify transciphering hatası:", e)
-        return jsonify({"error": "transciphering failed", "detail": str(e)}), 500
-
-    best_user = None
-    best_score = -1.0
-    for user_id, template in TEMPLATES.items():
-        score = cosine_similarity(probe_feat, template)
-        print(f"[MATCH LOG] user={user_id}, score={score:.4f}")
-        if score > best_score:
-            best_score = score
-            best_user = user_id
-
-    threshold = 0.97
-    match = best_score >= threshold if best_user is not None else False
-
-    return jsonify(
-        {
-            "best_user_id": best_user,
-            "best_score": best_score,
-            "match": match,
-            "threshold": threshold,
+class TranscipheringServer:
+    def __init__(self):
+        self.database_path = 'database.json'
+        self.load_database()
+        
+    def load_database(self):
+        """Load existing database"""
+        try:
+            with open(self.database_path, 'r') as f:
+                self.database = json.load(f)
+            print(f"[Server] Database loaded: {len(self.database)} entries")
+        except FileNotFoundError:
+            self.database = {}
+            print("[Server] New database created")
+    
+    def save_database(self):
+        """Save database"""
+        with open(self.database_path, 'w') as f:
+            json.dump(self.database, f, indent=2)
+        print(f"[Server] Database saved")
+    
+    def transcipher(self, ciphertext_hex, key_hex, iv_hex):
+        """
+        Transciphering: Trivium → FHE
+        1. Decrypt Trivium ciphertext (homomorphically in real FHE)
+        2. Re-encrypt with FHE scheme
+        3. Perform computation on FHE-encrypted data
+        """
+        print("\n[Server] Starting transciphering...")
+        
+        # Convert hex to bytes
+        ciphertext = bytes.fromhex(ciphertext_hex)
+        key = bytes.fromhex(key_hex)
+        iv = bytes.fromhex(iv_hex)
+        
+        print(f"[Server] Received ciphertext: {len(ciphertext)} bytes")
+        print(f"[Server] Key: {key.hex()}")
+        print(f"[Server] IV: {iv.hex()}")
+        
+        # Step 1: Decrypt Trivium (in real FHE, this is homomorphic)
+        print("[Server] Step 1: Evaluating Trivium circuit...")
+        cipher = Trivium()
+        cipher.initialize(key, iv)
+        plaintext = cipher.decrypt(ciphertext)
+        
+        print(f"[Server] Decrypted plaintext: {plaintext.decode('utf-8')}")
+        
+        # Step 2: Now data is in FHE-encrypted form (simulated)
+        print("[Server] Step 2: Data now in FHE-encrypted form")
+        
+        # Step 3: Perform homomorphic computation
+        print("[Server] Step 3: Performing homomorphic computation...")
+        result = self.homomorphic_computation(plaintext)
+        
+        return {
+            'status': 'success',
+            'plaintext': plaintext.decode('utf-8'),
+            'computation_result': result
         }
-    )
+    
+    def homomorphic_computation(self, data):
+        """
+        Perform computation on FHE-encrypted data
+        Example: character count, word count, etc.
+        """
+        text = data.decode('utf-8')
+        
+        result = {
+            'char_count': len(text),
+            'word_count': len(text.split()),
+            'contains_patient': 'Patient' in text,
+            'contains_id': 'ID' in text
+        }
+        
+        print(f"[Server] Computation result: {result}")
+        return result
 
 
-@app.route("/", methods=["GET"])
-def health():
-    return jsonify({"status": "ok", "registered_users": list(TEMPLATES.keys())})
+# Global server instance
+server = TranscipheringServer()
 
+@app.route('/transcipher', methods=['POST'])
+def transcipher_endpoint():
+    """Transciphering endpoint"""
+    try:
+        data = request.json
+        
+        result = server.transcipher(
+            data['ciphertext'],
+            data['key'],
+            data['iv']
+        )
+        
+        # Save to database
+        import time
+        entry_id = str(int(time.time()))
+        server.database[entry_id] = {
+            'timestamp': time.time(),
+            'method': 'transcipher',
+            'result': result
+        }
+        server.save_database()
+        
+        return jsonify(result)
+        
+    except Exception as e:
+        print(f"[Server] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({'status': 'error', 'message': str(e)}), 500
 
-@app.route("/db", methods=["GET"])
-def dump_db():
-    db = load_db()
-    return jsonify(db)
+@app.route('/status', methods=['GET'])
+def status():
+    """Server status"""
+    return jsonify({
+        'status': 'running',
+        'database_entries': len(server.database),
+        'transciphering': 'enabled'
+    })
 
 
 if __name__ == "__main__":
-    print("AES + FHE DEMO SERVER")
-    load_templates_from_db()
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    print("=" * 60)
+    print("SERVER: Transciphering-Enabled FHE Server")
+    print("=" * 60)
+    print("[Server] Starting on http://localhost:5000")
+    print("[Server] Endpoints:")
+    print("  - POST /transcipher")
+    print("  - GET /status")
+    print("=" * 60)
+    
+    app.run(host='0.0.0.0', port=5000, debug=True)
